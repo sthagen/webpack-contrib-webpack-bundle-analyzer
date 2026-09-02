@@ -3,6 +3,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const url = require("node:url");
 const puppeteer = require("puppeteer");
+const Logger = require("../src/Logger");
+const { getViewerData } = require("../src/analyzer");
+const { parseBundle } = require("../src/parseUtils");
 const { isZstdSupported } = require("../src/sizeUtils");
 
 let browser;
@@ -125,6 +128,98 @@ describe("Analyzer", () => {
     });
   });
 
+  it("should not attribute parsed sources across assets that reuse module IDs", () => {
+    const statsDir = path.resolve(
+      __dirname,
+      "./stats/with-worker-loader-dynamic-import",
+    );
+    // `getViewerData` changes the stats it receives, so read a new copy of them.
+    const stats = JSON.parse(
+      fs.readFileSync(path.join(statsDir, "stats.json"), "utf8"),
+    );
+
+    // Two compilations number their modules from `0`. Module ID `0` is a different module in
+    // each asset.
+    const moduleId = "0";
+    const rootSource = parseBundle(path.join(statsDir, "bundle.js")).modules[
+      moduleId
+    ];
+    const workerSource = parseBundle(path.join(statsDir, "bundle.worker.js"))
+      .modules[moduleId];
+
+    expect(rootSource).toEqual(expect.any(String));
+    expect(workerSource).not.toBe(rootSource);
+
+    const chartData = getViewerData(stats, statsDir);
+    const rootAsset = chartData.find((asset) => asset.label === "bundle.js");
+
+    // `parsedSize` is the length of the parsed source.
+    expect(rootAsset.groups).toHaveLength(1);
+    expect(rootAsset.groups[0].parsedSize).toBe(rootSource.length);
+  });
+
+  it("should not attribute parsed sources across assets that share a module", () => {
+    const statsDir = path.resolve(
+      __dirname,
+      "./stats/with-module-in-multiple-assets",
+    );
+    // `getViewerData` changes the stats it receives, so read a new copy of them.
+    const stats = JSON.parse(
+      fs.readFileSync(path.join(statsDir, "stats.json"), "utf8"),
+    );
+
+    // `messages.js` is one source module used by two bundles. Each bundle uses a different
+    // export, so Webpack creates a different factory for the module in each bundle.
+    const sharedModuleId = "906";
+    const expectedParsedSizes = {
+      "long-message.js": parseBundle(path.join(statsDir, "long-message.js"))
+        .modules[sharedModuleId].length,
+      "short-message.js": parseBundle(path.join(statsDir, "short-message.js"))
+        .modules[sharedModuleId].length,
+    };
+
+    expect(expectedParsedSizes["long-message.js"]).not.toBe(
+      expectedParsedSizes["short-message.js"],
+    );
+
+    const chartData = getViewerData(stats, statsDir);
+    const parsedSizes = Object.fromEntries(
+      chartData.map((asset) => [
+        asset.label,
+        asset.groups[0].groups.find((group) => group.label === "messages.js")
+          .parsedSize,
+      ]),
+    );
+
+    expect(parsedSizes).toEqual(expectedParsedSizes);
+  });
+
+  it("should show only stat sizes when no bundle can be parsed", () => {
+    const statsDir = path.resolve(
+      __dirname,
+      "./stats/with-module-in-multiple-assets",
+    );
+    const stats = JSON.parse(
+      fs.readFileSync(path.join(statsDir, "stats.json"), "utf8"),
+    );
+    const logger = new Logger("silent");
+    const warn = jest.spyOn(logger, "warn");
+
+    // No asset file is in this directory, so every asset fails to parse.
+    const chartData = getViewerData(stats, path.join(statsDir, "src"), {
+      logger,
+    });
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("No bundles were parsed"),
+    );
+
+    for (const asset of chartData) {
+      expect(asset.parsedSize).toBeUndefined();
+      expect(asset.statSize).toBeGreaterThan(0);
+    }
+  });
+
   it("should update the treemap when a chunk is deselected", async () => {
     generateReportFrom("with-worker-loader-dynamic-import/stats.json");
     const page = await browser.newPage();
@@ -184,6 +279,74 @@ describe("Analyzer", () => {
     expect(chartData).toMatchObject(
       require("./stats/with-modules-in-chunks/expected-chart-data"),
     );
+  });
+
+  it("should preserve module order and deduplicate modules for multi-chunk assets", () => {
+    const chartData = getViewerData(
+      {
+        assets: [
+          {
+            name: "multi-chunk.js",
+            size: 5,
+            chunks: ["string-chunk", 1],
+          },
+        ],
+        chunks: [],
+        entrypoints: {},
+        modules: [
+          {
+            id: 1,
+            identifier: "./numeric.js",
+            name: "./numeric.js",
+            size: 1,
+            chunks: [1],
+          },
+          {
+            id: 2,
+            identifier: "./shared.js",
+            name: "./shared.js",
+            size: 1,
+            chunks: [1, "string-chunk"],
+          },
+          {
+            id: 3,
+            identifier: "./string.js",
+            name: "./string.js",
+            size: 1,
+            chunks: ["string-chunk"],
+          },
+          {
+            id: 4,
+            identifier: "./unchunked.js",
+            name: "./unchunked.js",
+            size: 1,
+            chunks: [],
+          },
+          {
+            id: 1,
+            identifier: "./duplicate-id.js",
+            name: "./duplicate-id.js",
+            size: 1,
+            chunks: ["string-chunk"],
+          },
+          {
+            id: 5,
+            identifier: "webpack/runtime/test",
+            name: "webpack/runtime/test",
+            moduleType: "runtime",
+            size: 1,
+            chunks: [1],
+          },
+        ],
+      },
+      null,
+    );
+
+    expect(chartData[0].groups.map((group) => group.label)).toEqual([
+      "numeric.js",
+      "shared.js",
+      "string.js",
+    ]);
   });
 
   it("should record accurate byte lengths for sources with special chars", async () => {

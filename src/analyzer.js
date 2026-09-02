@@ -143,6 +143,54 @@ function getBundleModules(bundleStats) {
   });
 }
 
+/**
+ * @typedef {{ module: StatsModule, index: number }} IndexedModule
+ */
+
+/**
+ * @param {StatsModule[]} modules modules
+ * @returns {Map<string | number, IndexedModule[]>} modules indexed by chunk ID
+ */
+function getModulesByChunk(modules) {
+  /** @type {Map<string | number, IndexedModule[]>} */
+  const modulesByChunk = new Map();
+
+  for (const [index, statsModule] of modules.entries()) {
+    for (const chunk of statsModule.chunks || []) {
+      let chunkModules = modulesByChunk.get(chunk);
+
+      if (!chunkModules) {
+        chunkModules = [];
+        modulesByChunk.set(chunk, chunkModules);
+      }
+
+      chunkModules.push({ module: statsModule, index });
+    }
+  }
+
+  return modulesByChunk;
+}
+
+/**
+ * @param {StatsAsset} statsAsset stats asset
+ * @param {Map<string | number, IndexedModule[]>} modulesByChunk modules indexed by chunk ID
+ * @returns {StatsModule[]} modules belonging to the asset in their original order
+ */
+function getAssetModulesByChunk(statsAsset, modulesByChunk) {
+  /** @type {Map<StatsModule, IndexedModule>} */
+  const indexedModules = new Map();
+
+  for (const chunk of statsAsset.chunks || []) {
+    for (const indexedModule of modulesByChunk.get(chunk) || []) {
+      indexedModules.set(indexedModule.module, indexedModule);
+    }
+  }
+
+  return [...indexedModules.values()]
+    .toSorted((a, b) => a.index - b.index)
+    .map(({ module }) => module);
+}
+
 /** @typedef {Record<string, Record<string, boolean>>} ChunkToInitialByEntrypoint */
 
 /**
@@ -269,23 +317,55 @@ function getViewerData(bundleStats, bundleDir, opts) {
     );
   });
 
+  const rootModules = getBundleModules(bundleStats);
+  const rootModulesByChunk = getModulesByChunk(rootModules);
+  /** @type {Map<StatsAsset, StatsModule[]>} */
+  const rootAssetModules = new Map();
+
+  for (const statAsset of bundleStats.assets) {
+    if (!statAsset.isChild) {
+      rootAssetModules.set(
+        statAsset,
+        getAssetModulesByChunk(statAsset, rootModulesByChunk),
+      );
+    }
+  }
+
   // Trying to parse bundle assets and get real module sizes if `bundleDir` is provided
   /** @type {Record<string, { src: string, runtimeSrc: string }> | null} */
   let bundlesSources = null;
-  /** @type {Record<string | number, boolean> | null} */
-  let parsedModules = null;
+  // Parsed sources are stored per asset because different assets can reuse the same module IDs
+  // (e.g. a root bundle and a worker bundle both numbering their modules from `0`).
+  /** @type {Record<string, import("./parseUtils").Modules> | null} */
+  let parsedModulesByAsset = null;
 
   if (bundleDir) {
     bundlesSources = {};
-    parsedModules = {};
+    parsedModulesByAsset = {};
 
     for (const statAsset of bundleStats.assets) {
       const assetFile = path.join(bundleDir, statAsset.name);
+      const expectedModuleIds = statAsset.isChild
+        ? []
+        : /** @type {StatsModule[]} */ (rootAssetModules.get(statAsset)).reduce(
+            (moduleIds, statsModule) => {
+              if (
+                typeof statsModule.id === "string" ||
+                typeof statsModule.id === "number"
+              ) {
+                moduleIds.push(statsModule.id);
+              }
+
+              return moduleIds;
+            },
+            /** @type {(string | number)[]} */ ([]),
+          );
       let bundleInfo;
 
       try {
         bundleInfo = parseBundle(assetFile, {
           sourceType: statAsset.info.javascriptModule ? "module" : "script",
+          expectedModuleIds,
         });
       } catch (err) {
         const msg =
@@ -302,12 +382,12 @@ function getViewerData(bundleStats, bundleDir, opts) {
         src: bundleInfo.src,
         runtimeSrc: bundleInfo.runtimeSrc,
       };
-      Object.assign(parsedModules, bundleInfo.modules);
+      parsedModulesByAsset[statAsset.name] = bundleInfo.modules;
     }
 
     if (Object.keys(bundlesSources).length === 0) {
       bundlesSources = null;
-      parsedModules = null;
+      parsedModulesByAsset = null;
       logger.warn(
         "\nNo bundles were parsed. Analyzer will show only original module sizes from stats file.\n",
       );
@@ -317,21 +397,43 @@ function getViewerData(bundleStats, bundleDir, opts) {
   /** @typedef {{ size: number, parsedSize?: number, gzipSize?: number, brotliSize?: number, zstdSize?: number, modules: StatsModule[], tree: Folder }} Asset */
 
   const assets = bundleStats.assets.reduce((result, statAsset) => {
-    // If asset is a childAsset, then calculate appropriate bundle modules by looking through stats.children
-    const assetBundles = statAsset.isChild
-      ? getChildAssetBundles(bundleStats, statAsset.name)
-      : bundleStats;
     /** @type {StatsModule[]} */
-    const modules = assetBundles
-      ? // @ts-expect-error TODO looks like we have a bug with child compilation parsing, need to add test cases
-        getBundleModules(assetBundles)
-      : [];
+    let assetModules;
+
+    if (statAsset.isChild) {
+      // Preserve child-compilation matching because child assets use a different module list.
+      const assetBundles = getChildAssetBundles(bundleStats, statAsset.name);
+      /** @type {StatsModule[]} */
+      const modules = assetBundles
+        ? // @ts-expect-error TODO looks like we have a bug with child compilation parsing, need to add test cases
+          getBundleModules(assetBundles)
+        : [];
+      assetModules = modules.filter((statModule) =>
+        assetHasModule(statAsset, statModule),
+      );
+    } else {
+      assetModules = /** @type {StatsModule[]} */ (
+        rootAssetModules.get(statAsset)
+      );
+    }
+
+    // A module that is a part of more than one asset is one stats object. Every asset that
+    // contains that module gets the same object. The module tree reads `parsedSrc` late, after
+    // all assets are processed. Copy the modules for each asset. Then a parsed source that is
+    // set for one asset cannot change what another asset shows.
+    assetModules = assetModules.map((statsModule) => ({ ...statsModule }));
+
     const asset = (result[statAsset.name] = /** @type {Asset} */ ({
       size: statAsset.size,
     }));
     const assetSources =
       bundlesSources && Object.hasOwn(bundlesSources, statAsset.name)
         ? bundlesSources[statAsset.name]
+        : null;
+    const assetParsedModules =
+      parsedModulesByAsset &&
+      Object.hasOwn(parsedModulesByAsset, statAsset.name)
+        ? parsedModulesByAsset[statAsset.name]
         : null;
 
     if (assetSources) {
@@ -350,23 +452,17 @@ function getViewerData(bundleStats, bundleDir, opts) {
       }
     }
 
-    // Picking modules from current bundle script
-    /** @type {StatsModule[]} */
-    let assetModules = (modules || []).filter((statModule) =>
-      assetHasModule(statAsset, statModule),
-    );
-
     // Adding parsed sources
-    if (parsedModules) {
+    if (assetParsedModules) {
       /** @type {StatsModule[]} */
       const unparsedEntryModules = [];
 
       for (const statsModule of assetModules) {
         if (
           typeof statsModule.id !== "undefined" &&
-          parsedModules[statsModule.id]
+          Object.hasOwn(assetParsedModules, statsModule.id)
         ) {
-          statsModule.parsedSrc = parsedModules[statsModule.id];
+          statsModule.parsedSrc = assetParsedModules[statsModule.id];
         } else if (isEntryModule(statsModule)) {
           unparsedEntryModules.push(statsModule);
         }

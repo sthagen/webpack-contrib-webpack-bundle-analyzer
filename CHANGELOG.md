@@ -1,5 +1,33 @@
 # Changelog
 
+## 5.4.3
+
+### Patch Changes
+
+- Accept `brotli` and `zstd` in the CLI `--default-sizes` option, as the README documents. Without `--compression-algorithm`, they also select that compression algorithm. (by [@G26karthik](https://github.com/G26karthik) in [#755](https://github.com/webpack/webpack-bundle-analyzer/pull/755))
+
+- Fix `RangeError: Maximum call stack size exceeded` when a chunk contains a very large number of modules (around 130,000 or more). (by [@G26karthik](https://github.com/G26karthik) in [#753](https://github.com/webpack/webpack-bundle-analyzer/pull/753))
+
+- Count module and folder parsed sizes in UTF-8 bytes instead of UTF-16 code units, using the same units as asset parsed size and compressed sizes. (by [@PerryLink](https://github.com/PerryLink) in [#750](https://github.com/webpack/webpack-bundle-analyzer/pull/750))
+
+## 5.4.2
+
+### Patch Changes
+
+- Keep the drive letter of absolute Windows module paths and the server of UNC module paths, so modules that only differ by their drive or server are no longer merged into one node in the report. (by [@PerryLink](https://github.com/PerryLink) in [#747](https://github.com/webpack/webpack-bundle-analyzer/pull/747))
+
+## 5.4.1
+
+### Patch Changes
+
+- Fix `TypeError: Cannot read property 'forEach' of undefined` when child compilations or entrypoints have undefined or missing assets. (by [@ronakmaheshwari](https://github.com/ronakmaheshwari) in [#741](https://github.com/webpack/webpack-bundle-analyzer/pull/741))
+
+- Fix context menu background and border colors in dark mode. (by [@ronakmaheshwari](https://github.com/ronakmaheshwari) in [#744](https://github.com/webpack/webpack-bundle-analyzer/pull/744))
+
+- Fix the search results total size counting modules twice when both a directory and modules inside it match the search. (by [@GM-Andy](https://github.com/GM-Andy) in [#743](https://github.com/webpack/webpack-bundle-analyzer/pull/743))
+
+- Keep modules in the report when their names use Windows path separators, which happens when a module is resolved from another drive and Webpack keeps its absolute path as the module name. (by [@PerryLink](https://github.com/PerryLink) in [#745](https://github.com/webpack/webpack-bundle-analyzer/pull/745))
+
 ## 5.4.0
 
 ### Minor Changes
